@@ -1,0 +1,695 @@
+diff --git a/arch/arm/mach-exynos/include/mach/mipi_dsim.h b/arch/arm/mach-exynos/include/mach/mipi_dsim.h
+index 20e6ce7f72..75395a972c 100644
+--- a/arch/arm/mach-exynos/include/mach/mipi_dsim.h
++++ b/arch/arm/mach-exynos/include/mach/mipi_dsim.h
+@@ -374,6 +374,7 @@ void exynos_init_dsim_platform_data(struct vidinfo *vid);
+ 
+ /* panel driver init based on mipi dsi interface */
+ void s6e8ax0_init(void);
++void t0_amoled_init(void);
+ 
+ extern int mipi_power(void);
+ #endif /* _DSIM_H */
+diff --git a/board/samsung/midas/board_detect.c b/board/samsung/midas/board_detect.c
+index 39373f233c..00390bb390 100644
+--- a/board/samsung/midas/board_detect.c
++++ b/board/samsung/midas/board_detect.c
+@@ -158,6 +158,16 @@ void init_overlays(void)
+ 	}
+ }
+ 
++/* True on Galaxy Note 2 boards (t0: GT-N7100 / GT-N7105). */
++bool midas_is_n710x(void)
++{
++	if (cur_board == BOARD_MAX) {
++		cur_board = guess_board();
++	}
++
++	return cur_board == BOARD_N7100 || cur_board == BOARD_N7105;
++}
++
+ unsigned long midas_ram_size(void)
+ {
+ 	if (cur_board == BOARD_MAX) {
+diff --git a/board/samsung/midas/midas.h b/board/samsung/midas/midas.h
+index 4708982024..38c9108edf 100644
+--- a/board/samsung/midas/midas.h
++++ b/board/samsung/midas/midas.h
+@@ -10,6 +10,7 @@
+ int midas_led_action(int mask, enum led_state_t state);
+ void init_overlays(void);
+ unsigned long midas_ram_size(void);
++bool midas_is_n710x(void);
+ int xnufb_start(ulong fb, int bpp);
+ void xnufb_display_enable(int on);
+ 
+diff --git a/board/samsung/midas/xnufb.c b/board/samsung/midas/xnufb.c
+index 964d59f2e3..19b5de4315 100644
+--- a/board/samsung/midas/xnufb.c
++++ b/board/samsung/midas/xnufb.c
+@@ -1,11 +1,20 @@
+ // SPDX-License-Identifier: GPL-2.0+
+ /*
+- * xnufb: light the Galaxy S3 (midas) s6e8aa0 panel and leave FIMD0 scanning out a
+- * framebuffer, for the XNU bring-up (the kernel gets it as its video console).
++ * xnufb: light the Galaxy S3 (midas) s6e8aa0 panel, or the Galaxy Note 2 (t0)
++ * S6EVR02 / EA8061 panel, and leave FIMD0 scanning out a framebuffer, for the
++ * XNU bring-up (the kernel gets it as its video console).
+  *
+- * Power, reset and timings follow Linux (exynos4412-galaxy-s3.dtsi); FIMD and DSIM
+- * settings are Trats2's (exynos4412-trats2.dts), the same panel. DSIM and the panel
+- * init sequence are U-Boot's legacy drivers (drivers/video/exynos, s6e8ax0.c).
++ * S3: power and reset follow Linux (exynos4412-galaxy-s3.dtsi); FIMD and DSIM
++ * settings are Trats2's (exynos4412-trats2.dts). DSIM and the s6e8ax0 init
++ * sequence are U-Boot's legacy drivers (drivers/video/exynos, s6e8ax0.c).
++ *
++ * Note 2 (t0): panel timings, power rails (MAX77686 LDO13 1.8 V and LDO25
++ * 3.0 V), reset GPIO (GPF2[1]) and the OLED_ID strap (GPF1[0]: low = EA8061,
++ * high = S6EVR02) follow the LineageOS smdk4412 kernel (midas-lcd.c, t0-gpio.c,
++ * s3cfb_s6evr02.c, s3cfb_ea8061.c). Both t0 panels are driven by
++ * drivers/video/t0_amoled.c.
++ *
++ * NOT TESTED ON A GALAXY NOTE 2.
+  *
+  * usage: xnufb <fb address> [16|32]
+  */
+@@ -22,11 +31,45 @@
+ #include <asm/arch/power.h>
+ #include <asm/arch/system.h>
+ #include <power/regulator.h>
++#include <led.h>
++
++#include "midas.h"
+ 
+ #define FIMD0_BASE	0x11c00000
+ #define DSIM0_BASE	0x11c80000
+ #define PMU_MIPI_PHY0	0x10020710
+ 
++extern void sdelay(unsigned long);
++
++struct xnufb_panel_desc {
++	const char *name;
++	int hfp, hbp, hsw;	/* horizontal front porch, back porch, sync width */
++	int vfp, vbp, vsw;	/* vertical front porch, back porch, sync width */
++};
++
++static const struct xnufb_panel_desc s3_panel_desc = {
++	.name = "s6e8ax0",
++	.hfp = 5, .hbp = 5, .hsw = 5,
++	.vfp = 13, .vbp = 1, .vsw = 2,
++};
++
++/* Galaxy Note 2: AMS555HBxx (selected when OLED_ID reads high) */
++static const struct xnufb_panel_desc s6evr02_panel_desc = {
++	.name = "s6evr02",
++	.hfp = 70, .hbp = 40, .hsw = 3,
++	.vfp = 13, .vbp = 1, .vsw = 2,
++};
++
++/* Galaxy Note 2: EA8061 / Geminus (selected when OLED_ID reads low) */
++static const struct xnufb_panel_desc ea8061_panel_desc = {
++	.name = "ea8061",
++	.hfp = 52, .hbp = 121, .hsw = 4,
++	.vfp = 13, .vbp = 1, .vsw = 2,
++};
++
++static const struct xnufb_panel_desc *panel = &s3_panel_desc;
++static int panel_is_t0;
++
+ static vidinfo_t xnufb_panel = {
+ 	/* vl_width/vl_height: the DSIM code takes them as the resolution (MDRESOL), not mm */
+ 	.vl_col = 720, .vl_row = 1280, .vl_width = 720, .vl_height = 1280,
+@@ -43,7 +86,7 @@ static struct mipi_dsim_config dsim_config = {
+ 	.e_burst_mode = DSIM_BURST_SYNC_EVENT,
+ 	.e_no_data_lane = DSIM_DATA_LANE_4,
+ 	.e_byte_clk = DSIM_PLL_OUT_DIV8,
+-	/* Linux s6e8aa0 mode_flags: VIDEO | BURST | VSYNC_FLUSH | AUTO_VERT, HFP on */
++	/* Linux mode_flags: VIDEO | BURST | VSYNC_FLUSH | AUTO_VERT, HFP on */
+ 	.auto_vertical_cnt = 1,
+ 	.p = 3, .m = 125, .s = 1,	/* 24 MHz * 125 / 3 / 2 = 500 MHz (midas burst-clock) */
+ 	.pll_stable_time = 500,
+@@ -73,7 +116,7 @@ int mipi_power(void)
+ 	return reg_on("VMIPI_1.0V", 0) | reg_on("VMIPI_1.8V", 0);
+ }
+ 
+-/* exynos_mipi_dsi_init: panel vdd3 (GPC0[1]) and vci (LDO25), then a reset pulse */
++/* Galaxy S3 (midas): panel vdd3 (GPC0[1]) and vci (LDO25 = LCD_VCC_3.3V), then a reset pulse */
+ static int lcd_power(void)
+ {
+ 	gpio_request(EXYNOS4X12_GPIO_C01, "lcd_vdd3");
+@@ -88,6 +131,56 @@ static int lcd_power(void)
+ 	return 0;
+ }
+ 
++/*
++ * Galaxy Note 2 (t0): panel rails are MAX77686 LDO13 (VCC_1.8V_LCD) and
++ * LDO25 (VCI_3.0V_LCD); MLCD_RST is GPF2[1]. The t0 kernel powers both rails,
++ * then pulses reset high-low-high with 5 ms per step (midas-lcd.c).
++ */
++static int t0_lcd_power(void)
++{
++	int ret;
++
++	ret = reg_on("VCC_1.8V_LCD", 1800000);
++	ret |= reg_on("VCI_3.0V_LCD", 3000000);
++	mdelay(25);
++
++	gpio_request(EXYNOS4X12_GPIO_F21, "lcd_reset");
++	gpio_direction_output(EXYNOS4X12_GPIO_F21, 1);
++	mdelay(5);
++	gpio_set_value(EXYNOS4X12_GPIO_F21, 0);
++	mdelay(5);
++	gpio_set_value(EXYNOS4X12_GPIO_F21, 1);
++	mdelay(5);
++	return ret;
++}
++
++/* Select the panel: S3 always has s6e8ax0; Note 2 has two variants behind OLED_ID. */
++static void xnufb_detect_panel(void)
++{
++	panel_is_t0 = midas_is_n710x();
++	if (panel_is_t0) {
++		gpio_request(EXYNOS4X12_GPIO_F10, "OLED_ID");
++		gpio_cfg_pin(EXYNOS4X12_GPIO_F10, S5P_GPIO_INPUT);
++		gpio_set_pull(EXYNOS4X12_GPIO_F10, S5P_GPIO_PULL_DOWN);
++		sdelay(0x8000);
++		/* t0 kernel: OLED_ID low -> EA8061, otherwise S6EVR02 */
++		panel = gpio_get_value(EXYNOS4X12_GPIO_F10) ?
++			&s6evr02_panel_desc : &ea8061_panel_desc;
++	} else {
++		panel = &s3_panel_desc;
++	}
++
++	xnufb_panel.vl_hfpd = panel->hfp;
++	xnufb_panel.vl_hbpd = panel->hbp;
++	xnufb_panel.vl_hspw = panel->hsw;
++	xnufb_panel.vl_vfpd = panel->vfp;
++	xnufb_panel.vl_vbpd = panel->vbp;
++	xnufb_panel.vl_vspw = panel->vsw;
++	printf("xnufb: %s board, panel %s (OLED_ID %d)\n",
++	       panel_is_t0 ? "Note 2 (t0)" : "Galaxy S3 (midas)", panel->name,
++	       panel_is_t0 ? gpio_get_value(EXYNOS4X12_GPIO_F10) : -1);
++}
++
+ /* set_mipi_phy_ctrl() only handles the 4210 */
+ static void phy_enable(unsigned int index, unsigned int enable)
+ {
+@@ -116,16 +209,17 @@ static void fimd_init(ulong fb, int bpp)
+ {
+ 	struct exynos_fb *reg = (struct exynos_fb *)FIMD0_BASE;
+ 	unsigned int off = exynos_fimd_get_base_offset(), cfg, stride = 720 * bpp / 8;
+-	ulong pclk = 60 * (5 + 5 + 5 + 720) * (2 + 13 + 1 + 1280);
++	ulong pclk = 60UL * (panel->hsw + panel->hbp + panel->hfp + 720) *
++		     (panel->vsw + panel->vbp + panel->vfp + 1280);
+ 
+ 	writel(EXYNOS_VIDCON0_VIDOUT_RGB, &reg->vidcon0);
+ 	clrsetbits_le32(&reg->vidcon2, EXYNOS_VIDCON2_WB_MASK | EXYNOS_VIDCON2_TVFORMATSEL_MASK |
+ 			EXYNOS_VIDCON2_TVFORMATSEL_YUV_MASK, EXYNOS_VIDCON2_WB_DISABLE);
+ 	writel(EXYNOS_VIDCON1_IVCLK_RISING_EDGE, (ulong)&reg->vidcon1 + off);
+-	writel(EXYNOS_VIDTCON0_VFPD(13 - 1) | EXYNOS_VIDTCON0_VBPD(1 - 1) |
+-	       EXYNOS_VIDTCON0_VSPW(2 - 1), (ulong)&reg->vidtcon0 + off);
+-	writel(EXYNOS_VIDTCON1_HFPD(5 - 1) | EXYNOS_VIDTCON1_HBPD(5 - 1) |
+-	       EXYNOS_VIDTCON1_HSPW(5 - 1), (ulong)&reg->vidtcon1 + off);
++	writel(EXYNOS_VIDTCON0_VFPD(panel->vfp - 1) | EXYNOS_VIDTCON0_VBPD(panel->vbp - 1) |
++	       EXYNOS_VIDTCON0_VSPW(panel->vsw - 1), (ulong)&reg->vidtcon0 + off);
++	writel(EXYNOS_VIDTCON1_HFPD(panel->hfp - 1) | EXYNOS_VIDTCON1_HBPD(panel->hbp - 1) |
++	       EXYNOS_VIDTCON1_HSPW(panel->hsw - 1), (ulong)&reg->vidtcon1 + off);
+ 	writel(EXYNOS_VIDTCON2_HOZVAL(719) | EXYNOS_VIDTCON2_LINEVAL(1279) |
+ 	       EXYNOS_VIDTCON2_HOZVAL_E(719) | EXYNOS_VIDTCON2_LINEVAL_E(1279),
+ 	       (ulong)&reg->vidtcon2 + off);
+@@ -175,14 +269,21 @@ int xnufb_start(ulong fb, int bpp)
+ 		printf("xnufb: %dx%d %d bpp at %#lx (reused)\n", 720, 1280, bpp, fb);
+ 		return 0;
+ 	}
++	xnufb_detect_panel();
+ 	xnufb_panel.vl_bpix = bpp == 16 ? 4 : 5;
+ 
+ 	set_system_display_ctrl();
+ 	set_lcd_clk();
+ 	fimd_init(fb, bpp);
+ 	if (!xnufb_inited) {
++		strcpy(dsim_pd.lcd_panel_name, panel->name);
++		dsim_pd.lcd_power = panel_is_t0 ? t0_lcd_power : lcd_power;
++		dsim_lcd.name = (char *)panel->name;
+ 		exynos_mipi_dsi_register_lcd_device(&dsim_lcd);
+-		s6e8ax0_init();		/* binds to the device registered above */
++		if (panel_is_t0)
++			t0_amoled_init();
++		else
++			s6e8ax0_init();	/* binds to the device registered above */
+ 	}
+ 	ret = exynos_mipi_dsi_init(&dsim_pd);
+ 	if (!ret) {
+@@ -190,7 +291,7 @@ int xnufb_start(ulong fb, int bpp)
+ 		xnufb_bpp = bpp;
+ 		xnufb_enabled = 1;
+ 	}
+-	printf("xnufb: %dx%d %d bpp at %#lx: %d\n", 720, 1280, bpp, fb, ret);
++	printf("xnufb: %s %dx%d %d bpp at %#lx: %d\n", panel->name, 720, 1280, bpp, fb, ret);
+ 	return ret;
+ }
+ 
+diff --git a/drivers/video/Makefile b/drivers/video/Makefile
+index 7c9cc127af..ed0b5f4623 100644
+--- a/drivers/video/Makefile
++++ b/drivers/video/Makefile
+@@ -41,6 +41,7 @@ obj-$(CONFIG_OSD) += video_osd-uclass.o
+ obj-$(CONFIG_PXA_LCD) += pxa_lcd.o
+ obj-$(CONFIG_SANDBOX_OSD) += sandbox_osd.o
+ obj-$(CONFIG_S6E8AX0) += s6e8ax0.o
++obj-$(CONFIG_T0_AMOLED) += t0_amoled.o
+ obj-$(CONFIG_SCF0403_LCD) += scf0403_lcd.o
+ obj-$(CONFIG_VIDEO_ARM_MALIDP) += mali_dp.o
+ obj-$(CONFIG_VIDEO_BCM2835) += bcm2835.o
+diff --git a/drivers/video/exynos/exynos_mipi_dsi_common.c b/drivers/video/exynos/exynos_mipi_dsi_common.c
+index adf3d968b6..c497eb403d 100644
+--- a/drivers/video/exynos/exynos_mipi_dsi_common.c
++++ b/drivers/video/exynos/exynos_mipi_dsi_common.c
+@@ -9,6 +9,8 @@
+ #include <common.h>
+ #include <lcd.h>
+ #include <linux/err.h>
++#include <asm/io.h>
++#include <asm/arch/cpu.h>
+ #include <asm/arch/dsim.h>
+ #include <asm/arch/mipi_dsim.h>
+ 
+@@ -25,6 +27,23 @@
+ 
+ #define TRY_GET_FIFO_TIMEOUT	(5000 * 2)
+ 
++/* Return packet Data IDs for reads (MIPI DSI spec) */
++#define MIPI_RESP_GENERIC_RD_1	0x11
++#define MIPI_RESP_GENERIC_RD_2	0x12
++#define MIPI_RESP_GENERIC_RD_LONG	0x1a
++#define MIPI_RESP_DCS_RD_1	0x21
++#define MIPI_RESP_DCS_RD_2	0x22
++#define MIPI_RESP_DCS_RD_LONG	0x1c
++
++#define MIPI_DI_GENERIC_RD_1	0x14
++#define MIPI_DI_DCS_RD_0	0x06
++#define MIPI_DI_SET_MAX_PKT_SZ	0x37
++
++#define DSIM_INT_RX_DONE	18
++#define DSIM_RX_DONE_TIMEOUT	250	/* ms, same as the kernel DSIM_TIMEOUT */
++#define DSIM_RX_FIFO_READ_DONE	0x30800002
++#define DSIM_MAX_RX_FIFO	20
++
+ /* MIPI-DSIM status types. */
+ enum {
+ 	DSIM_STATE_INIT,	/* should be initialized. */
+@@ -230,6 +249,115 @@ int exynos_mipi_dsi_wr_data(struct mipi_dsim_device *dsim, unsigned int data_id,
+ 	return 0;
+ }
+ 
++/*
++ * Read a panel register and put the bytes into @buf.
++ * @dcs = 0: generic read with one parameter (DCS ID 0x14).
++ * @dcs = 1: DCS read with no parameter (DCS ID 0x06).
++ * Polls RX_DONE instead of using interrupts. Returns the byte count or a
++ * negative error code (0 bytes or less means the read failed).
++ *
++ * Follows s5p_dsim_rd_data()/s5p_dsim_dcs_rd_data() in the smdk4412 kernel.
++ */
++int exynos_mipi_dsi_rd_data(struct mipi_dsim_device *dsim, int dcs,
++			    unsigned char addr, unsigned int count,
++			    unsigned char *buf)
++{
++	struct exynos_mipi_dsim *mipi_dsim =
++		(struct exynos_mipi_dsim *)samsung_get_base_mipi_dsim();
++	unsigned int timeout = TRY_GET_FIFO_TIMEOUT;
++	unsigned int i, j, rxhd, temp, rxsize, wait;
++	unsigned char response;
++
++	if (dsim->state == DSIM_STATE_ULPS)
++		return -EINVAL;
++	if (count == 0)
++		return -EINVAL;
++
++	/* wait until the SFR header FIFO is empty (LPDT) */
++	while (!(exynos_mipi_dsi_get_fifo_state(dsim) & SFR_HEADER_EMPTY)) {
++		if ((timeout--) > 0)
++			mdelay(1);
++		else
++			return -EINVAL;
++	}
++
++	if (count == 1)
++		response = dcs ? MIPI_RESP_DCS_RD_1 : MIPI_RESP_GENERIC_RD_1;
++	else if (count == 2)
++		response = dcs ? MIPI_RESP_DCS_RD_2 : MIPI_RESP_GENERIC_RD_2;
++	else
++		response = dcs ? MIPI_RESP_DCS_RD_LONG :
++				 MIPI_RESP_GENERIC_RD_LONG;
++
++	/* make sure RX_DONE is not masked and clear stale status */
++	clrbits_le32(&mipi_dsim->intmsk, 1u << DSIM_INT_RX_DONE);
++	exynos_mipi_dsi_clear_all_interrupt(dsim);
++
++	/* set the maximum return packet size */
++	writel(DSIM_PKTHDR_DI(MIPI_DI_SET_MAX_PKT_SZ) |
++	       DSIM_PKTHDR_DAT0(count & 0xff) |
++	       DSIM_PKTHDR_DAT1((count >> 8) & 0xff), &mipi_dsim->pkthdr);
++
++	/* send the read request */
++	writel(DSIM_PKTHDR_DI(dcs ? MIPI_DI_DCS_RD_0 : MIPI_DI_GENERIC_RD_1) |
++	       DSIM_PKTHDR_DAT0(addr), &mipi_dsim->pkthdr);
++
++	for (wait = DSIM_RX_DONE_TIMEOUT; wait; wait--) {
++		if (readl(&mipi_dsim->intsrc) & (1u << DSIM_INT_RX_DONE))
++			break;
++		mdelay(1);
++	}
++	if (!wait) {
++		debug("mipi-dsi: read 0x%02x timed out\n", addr);
++		return -ETIMEDOUT;
++	}
++
++	rxhd = readl(&mipi_dsim->rxfifo);
++	if ((rxhd & 0xff) != response) {
++		debug("mipi-dsi: read 0x%02x bad response %#x (want %#x)\n",
++		      addr, rxhd, response);
++		goto err;
++	}
++
++	if (count <= 2) {
++		for (i = 0; i < count; i++)
++			buf[i] = (rxhd >> (8 + i * 8)) & 0xff;
++		return count;
++	}
++
++	rxsize = (rxhd >> 8) & 0xffff;
++	if (rxsize != count) {
++		debug("mipi-dsi: read 0x%02x size %u, want %u\n",
++		      addr, rxsize, count);
++		goto err;
++	}
++	for (i = 0; i < (rxsize >> 2); i++) {
++		temp = readl(&mipi_dsim->rxfifo);
++		for (j = 0; j < 4; j++)
++			buf[(i * 4) + j] = (temp >> (j * 8)) & 0xff;
++	}
++	if (rxsize % 4) {
++		temp = readl(&mipi_dsim->rxfifo);
++		for (j = 0; j < rxsize % 4; j++)
++			buf[(rxsize & ~3) + j] = (temp >> (j * 8)) & 0xff;
++	}
++
++	temp = readl(&mipi_dsim->rxfifo);
++	if (temp != DSIM_RX_FIFO_READ_DONE)
++		debug("mipi-dsi: read 0x%02x no RX FIFO done flag (%#x)\n",
++		      addr, temp);
++
++	return count;
++
++err:
++	for (i = 0; i <= DSIM_MAX_RX_FIFO; i++) {
++		temp = readl(&mipi_dsim->rxfifo);
++		if (temp == DSIM_RX_FIFO_READ_DONE)
++			break;
++	}
++	return -EIO;
++}
++
+ int exynos_mipi_dsi_pll_on(struct mipi_dsim_device *dsim, unsigned int enable)
+ {
+ 	int sw_timeout;
+diff --git a/drivers/video/exynos/exynos_mipi_dsi_common.h b/drivers/video/exynos/exynos_mipi_dsi_common.h
+index 06b440dd57..475c030bdc 100644
+--- a/drivers/video/exynos/exynos_mipi_dsi_common.h
++++ b/drivers/video/exynos/exynos_mipi_dsi_common.h
+@@ -13,6 +13,9 @@
+ 
+ int exynos_mipi_dsi_wr_data(struct mipi_dsim_device *dsim, unsigned int data_id,
+ 	const unsigned char *data0, unsigned int data1);
++int exynos_mipi_dsi_rd_data(struct mipi_dsim_device *dsim, int dcs,
++			    unsigned char addr, unsigned int count,
++			    unsigned char *buf);
+ int exynos_mipi_dsi_pll_on(struct mipi_dsim_device *dsim, unsigned int enable);
+ unsigned long exynos_mipi_dsi_change_pll(struct mipi_dsim_device *dsim,
+ 	unsigned int pre_divider, unsigned int main_divider,
+diff --git a/drivers/video/t0_amoled.c b/drivers/video/t0_amoled.c
+new file mode 100644
+index 0000000000..b100d41f64
+--- /dev/null
++++ b/drivers/video/t0_amoled.c
+@@ -0,0 +1,229 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * MIPI-DSI panel drivers for the Samsung Galaxy Note 2 (t0 / GT-N7100):
++ * S6EVR02 (AMS555HBxx) and EA8061 (Geminus) AMOLED panels, 720x1280.
++ *
++ * Register sequences are taken from the LineageOS smdk4412 kernel
++ * (drivers/video/samsung/s6evr02_param.h and ea8061_param.h).
++ *
++ * Like the kernel, this driver reads the panel ID over DSI and picks the
++ * sequence variant from it:
++ *   S6EVR02: read reg 0xD7 (generic read), ID[1] == 0x10 means the UB
++ *            (YOUM) variant; any other value uses the standard variant.
++ *   EA8061:  write 0xFD 0xD1, then read reg 0xFE (DCS read). ID[1] == 0x13
++ *            means the M4 variant, otherwise SM2. For SM2 the slew rate
++ *            sequence is picked from ID[2] (0..3, else rev 04).
++ * If the ID read fails, the driver falls back to the standard (non-UB) /
++ * SM2 variant, as the kernel does with a zeroed ID.
++ *
++ * Brightness/gamma tables are not sent here; the fixed default gamma
++ * sequence is used for non-UB S6EVR02 and none for EA8061, as before.
++ *
++ * NOT TESTED ON A GALAXY NOTE 2.
++ */
++
++#include <common.h>
++#include <asm/arch/mipi_dsim.h>
++
++#include "exynos/exynos_mipi_dsi_lowlevel.h"
++#include "exynos/exynos_mipi_dsi_common.h"
++
++#define T0_PANEL_ID_LEN	3
++
++static int t0_dcs_write(struct mipi_dsim_device *dsim_dev,
++			const unsigned char *seq, unsigned int len)
++{
++	struct mipi_dsim_master_ops *ops = dsim_dev->master_ops;
++
++	if (len == 1)
++		return ops->cmd_write(dsim_dev, MIPI_DSI_DCS_SHORT_WRITE, seq, 0);
++	if (len == 2)
++		return ops->cmd_write(dsim_dev, MIPI_DSI_DCS_SHORT_WRITE_PARAM,
++				      seq, 2);
++	return ops->cmd_write(dsim_dev, MIPI_DSI_DCS_LONG_WRITE, seq, len);
++}
++
++static void t0_display_on(struct mipi_dsim_device *dsim_dev)
++{
++	static const unsigned char display_on[] = { 0x29 };
++
++	t0_dcs_write(dsim_dev, display_on, ARRAY_SIZE(display_on));
++}
++
++static void t0_show_id(const char *panel, const unsigned char *id, int ret,
++		       const char *variant, const char *on_fail)
++{
++	if (ret < T0_PANEL_ID_LEN)
++		printf("t0_amoled: %s ID read failed (%d), using %s variant\n",
++		       panel, ret, on_fail);
++	else
++		printf("t0_amoled: %s ID %02x %02x %02x, %s variant\n",
++		       panel, id[0], id[1], id[2], variant);
++}
++
++/* ---------------- S6EVR02 (AMS555HBxx) ---------------- */
++
++#define S6EVR02_ID_REG	0xd7
++#define S6EVR02_ID_UB	0x10	/* S.LSI UB (YOUM) */
++
++static void s6evr02_panel_init(struct mipi_dsim_device *dsim_dev)
++{
++	static const unsigned char level2_key[] = { 0xf0, 0x5a, 0x5a };
++	static const unsigned char sleep_out[] = { 0x11 };
++	static const unsigned char gamma_set[] = {
++		0xca,
++		0x00, 0xff, 0x01, 0x1c, 0x01, 0x2c, 0xda, 0xd7, 0xda, 0xd5,
++		0xd2, 0xd6, 0xc1, 0xbc, 0xc2, 0xca, 0xb9, 0xcb, 0xdc, 0xe5,
++		0xdd, 0xda, 0xd8, 0xdd, 0xba, 0xa8, 0xc1, 0x6b, 0x20, 0xd7,
++		0x02, 0x03, 0x02,
++	};
++	static const unsigned char gamma_set_ub[] = {
++		0xca,
++		0x01, 0x27, 0x01, 0x3d, 0x01, 0x47, 0xd1, 0xd7, 0xd1, 0xca,
++		0xce, 0xcc, 0xc4, 0xb3, 0xb1, 0xa1, 0xb9, 0xb8, 0xa2, 0xce,
++		0xba, 0xc8, 0xc9, 0xad, 0x9b, 0x85, 0x53, 0x6a, 0x7e, 0xe3,
++		0x09, 0x09, 0x0b,
++	};
++	static const unsigned char gamma_update[] = { 0xf7, 0x03 };
++	static const unsigned char brightness_on[] = { 0x53, 0x20 };
++	static const unsigned char aor_control[] = { 0x51, 0xff };
++	static const unsigned char elvss_set[] = { 0xb6, 0x08, 0x07 };
++	static const unsigned char acl_off[] = { 0x55, 0x00, 0x00 };
++	unsigned char id[T0_PANEL_ID_LEN] = { 0 };
++	int ret, is_ub;
++
++	/* Kernel s6evr02_probe(): read ID from reg 0xD7 with a generic read. */
++	ret = exynos_mipi_dsi_rd_data(dsim_dev, 0, S6EVR02_ID_REG,
++				      T0_PANEL_ID_LEN, id);
++	is_ub = ret >= T0_PANEL_ID_LEN && id[1] == S6EVR02_ID_UB;
++	t0_show_id("s6evr02", id, ret, is_ub ? "UB" : "standard", "standard");
++
++	t0_dcs_write(dsim_dev, level2_key, ARRAY_SIZE(level2_key));
++	t0_dcs_write(dsim_dev, sleep_out, ARRAY_SIZE(sleep_out));
++	mdelay(20);
++
++	/* Kernel s6evr02_ldi_init() */
++	t0_dcs_write(dsim_dev, is_ub ? gamma_set_ub : gamma_set,
++		     ARRAY_SIZE(gamma_set));
++	t0_dcs_write(dsim_dev, gamma_update, ARRAY_SIZE(gamma_update));
++	t0_dcs_write(dsim_dev, brightness_on, ARRAY_SIZE(brightness_on));
++	t0_dcs_write(dsim_dev, aor_control, ARRAY_SIZE(aor_control));
++	t0_dcs_write(dsim_dev, elvss_set, ARRAY_SIZE(elvss_set));
++	t0_dcs_write(dsim_dev, acl_off, ARRAY_SIZE(acl_off));
++	mdelay(120);
++}
++
++static int s6evr02_panel_set(struct mipi_dsim_device *dsim_dev)
++{
++	s6evr02_panel_init(dsim_dev);
++	return 0;
++}
++
++static struct mipi_dsim_lcd_driver s6evr02_driver = {
++	.name = "s6evr02",
++	.id = -1,
++	.mipi_panel_init = s6evr02_panel_set,
++	.mipi_display_on = t0_display_on,
++};
++
++/* ---------------- EA8061 (Geminus) ---------------- */
++
++#define EA8061_ID_SET_REG	0xfd
++#define EA8061_ID_SET_VAL	0xd1
++#define EA8061_ID_REG		0xfe
++#define EA8061_ID_M4		0x13	/* ID[1]: M4 variant */
++
++static const unsigned char ea8061_slew_rev04[] = { 0xb4, 0x33, 0x0a, 0x00 };
++static const unsigned char ea8061_slew_rev03[] = { 0xb4, 0x33, 0x0d, 0x00 };
++static const unsigned char ea8061_slew_rev02[] = { 0xb4, 0x33, 0x09, 0x00 };
++static const unsigned char ea8061_slew_rev01[] = { 0xb4, 0x33, 0x0e, 0x00 };
++static const unsigned char ea8061_slew_rev00[] = { 0xb4, 0x33, 0x0e, 0x00 };
++
++static const unsigned char *ea8061_slew(int is_m4, const unsigned char *id,
++					int ret)
++{
++	static const unsigned char * const rev[] = {
++		ea8061_slew_rev00, ea8061_slew_rev01, ea8061_slew_rev02,
++		ea8061_slew_rev03,
++	};
++
++	/* M4 uses the rev 03 sequence; SM2 picks by ID[2]. */
++	if (is_m4)
++		return ea8061_slew_rev03;
++	if (ret >= T0_PANEL_ID_LEN && id[2] < ARRAY_SIZE(rev))
++		return rev[id[2]];
++	return ea8061_slew_rev04;
++}
++
++static void ea8061_panel_init(struct mipi_dsim_device *dsim_dev)
++{
++	static const unsigned char level2_key[] = { 0xf0, 0x5a, 0x5a };
++	static const unsigned char level3_key[] = { 0xfc, 0x5a, 0x5a };
++	static const unsigned char id_set_key[] = {
++		EA8061_ID_SET_REG, EA8061_ID_SET_VAL
++	};
++	static const unsigned char panel_cond[] = {
++		0xc4,
++		0x4e, 0xbd, 0x00, 0x00, 0x58, 0xa7, 0x0b, 0x34, 0x00, 0x00,
++		0x00, 0x00, 0x00, 0x0b, 0x92, 0x0b, 0x92, 0x08, 0x08, 0x07,
++		0x30, 0x30, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x04,
++		0x04,
++	};
++	static const unsigned char m4_panel_cond[] = {
++		0xc4,
++		0x4e, 0xbd, 0x00, 0x00, 0x58, 0xa7, 0x0b, 0x34, 0x00, 0x00,
++		0x00, 0x00, 0x00, 0x0b, 0x92, 0x0b, 0x92, 0x08, 0x08, 0x07,
++		0x30, 0x50, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x04,
++		0x04,
++	};
++	static const unsigned char display_cond[] = { 0x36, 0x02 };
++	static const unsigned char ltps_aid[] = { 0xb3, 0x00, 0x0a };
++	static const unsigned char elvss_set[] = {
++		0xb2, 0x0e, 0xb4, 0xa0, 0x00, 0x00, 0x00, 0x00,
++	};
++	static const unsigned char wcabc_control[] = { 0x55, 0x00 };
++	static const unsigned char sleep_out[] = { 0x11 };
++	unsigned char id[T0_PANEL_ID_LEN] = { 0 };
++	int ret, is_m4;
++
++	/* Kernel ea8061_read_id(): write 0xFD 0xD1, then DCS read reg 0xFE. */
++	t0_dcs_write(dsim_dev, id_set_key, ARRAY_SIZE(id_set_key));
++	ret = exynos_mipi_dsi_rd_data(dsim_dev, 1, EA8061_ID_REG,
++				      T0_PANEL_ID_LEN, id);
++	is_m4 = ret >= T0_PANEL_ID_LEN && id[1] == EA8061_ID_M4;
++	t0_show_id("ea8061", id, ret, is_m4 ? "M4" : "SM2", "SM2");
++
++	t0_dcs_write(dsim_dev, level2_key, ARRAY_SIZE(level2_key));
++	t0_dcs_write(dsim_dev, level3_key, ARRAY_SIZE(level3_key));
++
++	/* Kernel ea8061_ldi_init(); both panel_cond tables have the same size */
++	t0_dcs_write(dsim_dev, is_m4 ? m4_panel_cond : panel_cond,
++		     ARRAY_SIZE(panel_cond));
++	t0_dcs_write(dsim_dev, display_cond, ARRAY_SIZE(display_cond));
++	t0_dcs_write(dsim_dev, ltps_aid, ARRAY_SIZE(ltps_aid));
++	t0_dcs_write(dsim_dev, elvss_set, ARRAY_SIZE(elvss_set));
++	t0_dcs_write(dsim_dev, wcabc_control, ARRAY_SIZE(wcabc_control));
++	t0_dcs_write(dsim_dev, ea8061_slew(is_m4, id, ret), 4);
++
++	t0_dcs_write(dsim_dev, sleep_out, ARRAY_SIZE(sleep_out));
++	mdelay(120);
++}
++
++static int ea8061_panel_set(struct mipi_dsim_device *dsim_dev)
++{
++	ea8061_panel_init(dsim_dev);
++	return 0;
++}
++
++static struct mipi_dsim_lcd_driver ea8061_driver = {
++	.name = "ea8061",
++	.id = -1,
++	.mipi_panel_init = ea8061_panel_set,
++	.mipi_display_on = t0_display_on,
++};
++
++void t0_amoled_init(void)
++{
++	exynos_mipi_dsi_register_lcd_driver(&s6evr02_driver);
++	exynos_mipi_dsi_register_lcd_driver(&ea8061_driver);
++}
+diff --git a/include/configs/midas.h b/include/configs/midas.h
+index 8c6ec1277b..eec755b832 100644
+--- a/include/configs/midas.h
++++ b/include/configs/midas.h
+@@ -25,10 +25,12 @@
+ #define CONFIG_ENV_VARS_UBOOT_RUNTIME_CONFIG
+ #define CONFIG_REVISION_TAG
+ 
+-/* xnufb (board/samsung/midas/xnufb.c): legacy Exynos4 DSIM + s6e8ax0 panel */
++/* xnufb (board/samsung/midas/xnufb.c): legacy Exynos4 DSIM + panel drivers
++ * (s6e8ax0 for Galaxy S3 midas; s6evr02/ea8061 for Galaxy Note 2 t0) */
+ #ifndef CONFIG_SPL_BUILD
+ #define CONFIG_EXYNOS_MIPI_DSIM
+ #define CONFIG_S6E8AX0
++#define CONFIG_T0_AMOLED
+ #endif
+ 
+ /* 1GB of DRAM */
+diff --git a/scripts/config_whitelist.txt b/scripts/config_whitelist.txt
+index cf1808e051..d58a257675 100644
+--- a/scripts/config_whitelist.txt
++++ b/scripts/config_whitelist.txt
+@@ -4094,6 +4094,7 @@ CONFIG_SYS_XIMG_LEN
+ CONFIG_SYS_ZYNQ_QSPI_WAIT
+ CONFIG_SYS_ZYNQ_SPI_WAIT
+ CONFIG_SYS_i2C_FSL
++CONFIG_T0_AMOLED
+ CONFIG_TAM3517_SETTINGS
+ CONFIG_TCA642X
+ CONFIG_TEGRA_BOARD_STRING
