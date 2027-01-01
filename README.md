@@ -8,7 +8,7 @@ Not tested on a real Galaxy Note 2.
 
 8. Galaxy Note 2 (GT-N7100 / t0) — UNTESTED
 
-    Warning: Nothing in this section was tested on a real Galaxy Note 2. The U-Boot stage, tools/mkxnu.py target selection and the xnushim drivers exist. Touch uses a new Melfas MMS152 path. Display (FIMD0), Wi-Fi (BCM4334 on SDHCI3) and touch keys (Cypress @ 0x20) use the same hardware blocks, pins and addresses as on the S3 (checked in the t0 kernel), so the S3 shim code applies unchanged. Audio, sensors, camera and the iOS 6.1.6 root filesystem are not ported. Back up your partitions first (Section 1).
+    Warning: Nothing in this section was tested on a real Galaxy Note 2. The U-Boot stage, tools/mkxnu.py target selection and the xnushim drivers exist. Touch uses a new Melfas MMS152 path. Display (FIMD0), Wi-Fi (BCM4334 on SDHCI3) and touch keys (Cypress @ 0x20) use the same hardware blocks, pins and addresses as on the S3 (checked in the t0 kernel), so the S3 shim code applies unchanged. Audio, sensors, camera are not ported. Back up your partitions first (Section 1).
 
 8.1 Build the Note 2 U-Boot (out/chain.itb)
 ___
