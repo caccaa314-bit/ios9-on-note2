@@ -11,34 +11,33 @@ Not tested on a real Galaxy Note 2.
     Warning: Nothing in this section was tested on a real Galaxy Note 2. The U-Boot stage, tools/mkxnu.py target selection and the xnushim drivers exist. Touch uses a new Melfas MMS152 path. Display (FIMD0), Wi-Fi (BCM4334 on SDHCI3) and touch keys (Cypress @ 0x20) use the same hardware blocks, pins and addresses as on the S3 (checked in the t0 kernel), so the S3 shim code applies unchanged. Audio, sensors, camera and the iOS 6.1.6 root filesystem are not ported. Back up your partitions first (Section 1).
 
 8.1 Build the Note 2 U-Boot (out/chain.itb)
-
+___
 git clone https://github.com/fourkbomb/u-boot.git u-boot
 git -C u-boot checkout d78ae52c24500808f16cd9ec788cf4b42af41300
 git -C u-boot apply ../patches/u-boot-midas-xnu.patch
 git -C u-boot apply ../patches/u-boot-t0-xnu.patch
 TAG=standalone bash tools/build-chain.sh
-Copy
-
+(Copy)
+___
 The patch adds the Note 2 (t0) board path: panel rails (LDO13 1.8 V, LDO25 3.0 V), reset (GPF2[1]), OLED_ID strap (GPF1[0]: low = EA8061, high = S6EVR02), panel timings, and the S6EVR02 / EA8061 DSI drivers.
 
 At run time xnufb reads the panel ID over DSI and prints the variant it uses, for example:
-
+___
 xnufb: Note 2 (t0) board, panel s6evr02 (OLED_ID 1)
 t0_amoled: s6evr02 ID 10 xx xx, UB variant
-Copy
-
+___
 S6EVR02: ID[1] == 0x10 selects UB (YOUM), else standard. EA8061: ID[1] == 0x13 selects M4, else SM2. On SM2, ID[2] selects the slew sequence (0…3, else rev 04). If the read fails, the driver uses standard / SM2 and prints the error. UNTESTED.
 8.2 Build the Note 2 XNU FIT Image (UNTESTED)
-
+___
 mkxnu.py takes per-device settings with --device n7100 (dot-pitch 267 PPI). The Note 2 PIT is not in the repo, so give the partition start LBAs from your own PIT dump:
-
-heimdall print-pit --no-reboot > pit.txt   # in Download Mode
+___
+heimdall print-pit --no-reboot > pit.txt   # in Download Mode#
 python3 tools/mkxnu.py --device n7100 --pit pit.txt \
   --emmc-root --emmc-var --fb --disp --gpu \
   --args "cpus=4 serial=3 cs_enforcement_disable=1 amfi_get_out_of_my_way=1" \
   -o out/xnu-n7100.itb
-Copy
-
+(Copy)
+___
 --pit reads the SYSTEM / USERDATA start blocks from the heimdall print-pit text. Without a PIT, pass --system-lba N / --userdata-lba N. mkxnu.py stops if a needed LBA is missing. The CACHE read limit (0xb000 sectors) is the same as on the S3.
 
 This build was run in the project workspace with the iPhone4,1 iOS 9.3.5 firmware from tools/fw.py: the S3 image (out/xnu.itb) and the Note 2 image (out/xnu-n7100.itb, built with a sample PIT) both complete. The sample PIT numbers are not real Note 2 values: always rebuild with your own pit.txt. UNTESTED on hardware: not run on a Note 2. With --device n7100:
